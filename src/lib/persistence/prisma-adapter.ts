@@ -290,32 +290,34 @@ export const prismaHouseholdPersistenceAdapter: HouseholdPersistenceAdapter = {
   async setTaskCompleted(context, taskId, completed): Promise<TaskSummary> {
     requireHouseholdPermission(context, "manage_shared_items");
     const prisma = getPrismaClient();
+    const status = completed ? "done" : "open";
+    const scope = { id: taskId, householdId: context.householdId };
 
     return prisma.$transaction(async (transaction) => {
-      const [member, existing] = await Promise.all([
-        transaction.householdMember.findFirst({
-          where: { id: context.memberId, householdId: context.householdId, userId: context.userId, status: "active" },
-          select: { id: true },
-        }),
-        transaction.task.findFirst({
-          where: { id: taskId, householdId: context.householdId },
-          select: { id: true },
-        }),
-      ]);
-      if (!member || !existing) throw new Error("The task is not available to this household member.");
+      const member = await transaction.householdMember.findFirst({
+        where: { id: context.memberId, householdId: context.householdId, userId: context.userId, status: "active" },
+        select: { id: true },
+      });
+      if (!member) throw new Error("The task is not available to this household member.");
 
-      const task = await transaction.task.update({
-        where: { id: existing.id },
+      // Match the old state in the update so concurrent replays cannot both record a transition.
+      const { count } = await transaction.task.updateMany({
+        where: { ...scope, status: { not: status } },
         data: {
-          status: completed ? "done" : "open",
+          status,
           stage: completed ? "done" : "action",
           completedAt: completed ? new Date() : null,
         },
+      });
+      const task = await transaction.task.findFirst({
+        where: scope,
         select: {
           id: true, householdId: true, title: true, notes: true, status: true, stage: true,
           priority: true, dueAt: true, assignedMemberId: true, createdByMemberId: true, sourceReferenceId: true,
         },
       });
+      if (!task) throw new Error("The task is not available to this household member.");
+      if (count === 0) return task;
       await transaction.activityEvent.create({
         data: {
           householdId: context.householdId, actorUserId: context.userId, actorMemberId: context.memberId,
@@ -324,7 +326,7 @@ export const prismaHouseholdPersistenceAdapter: HouseholdPersistenceAdapter = {
         },
       });
       return task;
-    });
+    }, { isolationLevel: "ReadCommitted" });
   },
 
   async listReminders(context): Promise<ReminderSummary[]> {
